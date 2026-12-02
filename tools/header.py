@@ -25,8 +25,9 @@ THEMES = {
 }
 
 W, H = 900, 240
-# Sweep loop timing (seconds): playhead crossing, hold fully lit, fade out.
-SWEEP_S, HOLD_S, FADE_S = 5.0, 1.5, 0.8
+# Recognition sweep: playhead speed (px/s), how far behind the playhead the
+# colour takes to fade back to grey (px), and the pause before it repeats (s).
+SPEED, TRAIL, PAUSE_S = 165, 300, 0.6
 SANS = "-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
 MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 
@@ -57,20 +58,37 @@ def render(theme):
     span = x1 - x0
 
     # Recognition sweep, looping: a playhead crosses the waveform left to
-    # right, lighting bars as it goes; each word lights when the playhead
-    # leaves its segment. Then hold, fade, restart. SMIL so it animates inside
-    # GitHub's <img> rendering of the SVG.
-    dur = f"{SWEEP_S + HOLD_S + FADE_S}s"
-    k_end = SWEEP_S / (SWEEP_S + HOLD_S + FADE_S)            # sweep done
-    k_hold = (SWEEP_S + HOLD_S) / (SWEEP_S + HOLD_S + FADE_S)  # fade starts
-    loop = f'dur="{dur}" repeatCount="indefinite"'
+    # right. Bars light up as it reaches them and slowly fade back to grey
+    # behind it (a moving gradient mask over the lit layer); each word lights
+    # as the playhead reaches its centre and fades on the same trail. SMIL so
+    # it animates inside GitHub's <img> rendering of the SVG.
+    travel = span + TRAIL                 # mask moves until its tail clears x1
+    sweep_s = travel / SPEED
+    cycle = sweep_s + PAUSE_S
+    loop = f'dur="{cycle:.2f}s" repeatCount="indefinite"'
+
+    def k(px):
+        """keyTime when the playhead is px past x0."""
+        return px / SPEED / cycle
+
+    k_sweep = k(travel)                   # mask tail has cleared the wave
+    k_head = k(span)                      # playhead reaches the right edge
 
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" '
            f'viewBox="0 0 {W} {H}" role="img" aria-label="{cfg["name"]}">',
            '<defs>',
-           f'<clipPath id="lit"><rect x="{x0 - 2}" y="0" width="0" height="{H}">'
-           f'<animate attributeName="width" values="0;{span + 4};{span + 4}" '
-           f'keyTimes="0;{k_end:.3f};1" {loop}/></rect></clipPath>',
+           # Black (hidden) at the tail, white (lit) at the playhead.
+           '<linearGradient id="fade" x1="0" x2="1" y1="0" y2="0">'
+           '<stop offset="0" stop-color="#000"/>'
+           '<stop offset="0.55" stop-color="#666"/>'
+           '<stop offset="0.92" stop-color="#fff"/>'
+           '<stop offset="1" stop-color="#fff"/>'
+           '</linearGradient>',
+           f'<mask id="lit" maskUnits="userSpaceOnUse" x="0" y="0" width="{W}" height="{H}">'
+           f'<g><animateTransform attributeName="transform" type="translate" '
+           f'values="0 0;{travel} 0;{travel} 0" keyTimes="0;{k_sweep:.4f};1" {loop}/>'
+           f'<rect x="{x0 - TRAIL}" y="0" width="{TRAIL}" height="{H}" fill="url(#fade)"/>'
+           '</g></mask>',
            f'<linearGradient id="trail" x1="0" x2="1" y1="0" y2="0">'
            f'<stop offset="0" stop-color="{t["accent"]}" stop-opacity="0"/>'
            f'<stop offset="1" stop-color="{t["accent"]}" stop-opacity="0.18"/>'
@@ -86,18 +104,16 @@ def render(theme):
     bar_svg = [f'<rect x="{x:.1f}" y="{mid - h / 2:.1f}" width="{bw:.1f}" '
                f'height="{h:.1f}" rx="{bw / 2:.1f}"/>' for x, h, _ in bars]
 
-    # Unrecognised layer, then the lit copy revealed by the moving clip.
+    # Unrecognised layer, then the lit copy shown through the moving mask.
     out.append(f'<g fill="{t["wave"]}">' + "".join(bar_svg) + "</g>")
-    out.append(f'<g fill="{t["accent"]}" clip-path="url(#lit)">'
-               f'<animate attributeName="opacity" values="1;1;0" '
-               f'keyTimes="0;{k_hold:.3f};1" {loop}/>' + "".join(bar_svg) + "</g>")
+    out.append(f'<g fill="{t["accent"]}" mask="url(#lit)">' + "".join(bar_svg) + "</g>")
 
-    # Playhead with a soft trail behind it.
+    # Playhead with a soft glow behind it; hidden once it reaches the edge.
     top, bot = mid - 48, mid + 48
     out.append(f'<g opacity="0"><animate attributeName="opacity" '
-               f'values="1;1;0;0" keyTimes="0;{k_end - 0.02:.3f};{k_end:.3f};1" {loop}/>'
+               f'values="1;1;0;0" keyTimes="0;{k_head - 0.01:.4f};{k_head:.4f};1" {loop}/>'
                f'<animateTransform attributeName="transform" type="translate" '
-               f'values="0 0;{span} 0;{span} 0" keyTimes="0;{k_end:.3f};1" {loop}/>'
+               f'values="0 0;{span} 0;{span} 0" keyTimes="0;{k_head:.4f};1" {loop}/>'
                f'<rect x="{x0 - 60}" y="{top}" width="60" height="{bot - top}" fill="url(#trail)"/>'
                f'<rect x="{x0 - 1}" y="{top}" width="2" height="{bot - top}" rx="1" '
                f'fill="{t["accent"]}"/></g>')
@@ -111,12 +127,15 @@ def render(theme):
         text = (f'x="{cx:.1f}" y="212" text-anchor="middle" font-family="{SANS}" '
                 f'font-size="17"')
         out.append(f'<text {text} fill="{t["muted"]}">{tok}</text>')
-        # Word is "recognised" once the playhead leaves its segment.
-        k_on = k_end * (i + 1) / n
-        k_in = min(k_on + 0.03, k_hold)
+        # Word lights as the playhead reaches its centre, then fades back on
+        # the same trail as the bars beneath it.
+        d = cx - x0
+        k_on, k_full = k(d), k(d + 0.08 * TRAIL)
+        k_mid, k_off = k(d + 0.45 * TRAIL), k(d + TRAIL)
         out.append(f'<text {text} fill="{t["accent"]}" opacity="0">{tok}'
-                   f'<animate attributeName="opacity" values="0;0;1;1;0" '
-                   f'keyTimes="0;{k_on:.3f};{k_in:.3f};{k_hold:.3f};1" {loop}/></text>')
+                   f'<animate attributeName="opacity" values="0;0;1;0.4;0;0" '
+                   f'keyTimes="0;{k_on:.4f};{k_full:.4f};{k_mid:.4f};{k_off:.4f};1" '
+                   f'{loop}/></text>')
     out.append(f'<line x1="{x1}" y1="180" x2="{x1}" y2="192" stroke="{t["rule"]}"/>')
     out.append("</svg>")
     return "\n".join(out)
